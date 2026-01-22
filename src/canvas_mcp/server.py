@@ -17,7 +17,7 @@ Supports two transport modes:
 import argparse
 import sys
 
-from mcp.server.fastmcp import FastMCP
+from fastmcp import FastMCP
 
 from .core.config import get_config, validate_config
 from .core.logging import log_error, log_info
@@ -57,13 +57,7 @@ def create_server() -> FastMCP:
     if config.multi_tenant:
         from .core.auth import CanvasTokenVerifier
         auth = CanvasTokenVerifier()
-        mcp = FastMCP(
-            config.mcp_server_name,
-            auth=auth,
-            host=config.sse_host,
-            port=config.sse_port,
-            sse_path=config.sse_path,
-        )
+        mcp = FastMCP(config.mcp_server_name, auth=auth)
     else:
         # Single-tenant mode: no auth needed (credentials from env vars)
         mcp = FastMCP(config.mcp_server_name)
@@ -216,7 +210,15 @@ def main() -> None:
 
     try:
         # Run the server with appropriate transport
-        mcp.run(transport=config.transport)
+        if config.multi_tenant:
+            mcp.run(
+                transport=config.transport,
+                host=config.sse_host,
+                port=config.sse_port,
+                path=config.sse_path,
+            )
+        else:
+            mcp.run(transport=config.transport)
     except KeyboardInterrupt:
         log_info("\nShutting down server...")
     except Exception as e:

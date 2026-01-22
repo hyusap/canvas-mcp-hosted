@@ -6,6 +6,7 @@ from .validation import validate_params, validate_parameter, format_error, is_er
 from .dates import format_date, parse_date, truncate_text
 from .types import CourseInfo, AssignmentInfo, PageInfo, AnnouncementInfo
 from .config import get_config, validate_config, API_BASE_URL, API_TOKEN
+from .auth import CanvasTokenVerifier, get_canvas_credentials
 
 __all__ = [
     'make_canvas_request',
@@ -28,5 +29,7 @@ __all__ = [
     'get_config',
     'validate_config',
     'API_BASE_URL',
-    'API_TOKEN'
+    'API_TOKEN',
+    'CanvasTokenVerifier',
+    'get_canvas_credentials',
 ]

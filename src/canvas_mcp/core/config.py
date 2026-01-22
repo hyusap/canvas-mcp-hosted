@@ -1,7 +1,21 @@
-"""Configuration management for Canvas MCP server."""
+"""Configuration management for Canvas MCP server.
+
+Supports two modes:
+1. Single-tenant (stdio): Credentials from environment variables
+2. Multi-tenant (SSE): Credentials from bearer token per request
+
+For SSE multi-tenant mode:
+- Set CANVAS_MCP_TRANSPORT=sse
+- Credentials come from bearer token in format: url|apikey
+- CANVAS_API_TOKEN and CANVAS_API_URL are not required
+
+For stdio single-tenant mode:
+- CANVAS_API_TOKEN and CANVAS_API_URL are required
+"""
 
 import os
 import sys
+from typing import Literal
 
 from dotenv import load_dotenv
 
@@ -9,6 +23,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 _INVALID_INT_ENV_VARS: dict[str, str] = {}
+
+# Transport type
+TransportType = Literal["stdio", "sse", "streamable-http"]
 
 
 def _bool_env(name: str, default: bool) -> bool:
@@ -30,12 +47,29 @@ def _int_env(name: str, default: int) -> int:
 
 
 class Config:
-    """Configuration class for Canvas MCP server."""
+    """Configuration class for Canvas MCP server.
+    
+    Attributes:
+        transport: Transport type ("stdio", "sse", or "streamable-http")
+        multi_tenant: True if using SSE transport (credentials from bearer token)
+        canvas_api_token: Canvas API token (only used in stdio mode)
+        canvas_api_url: Canvas API URL (only used in stdio mode)
+    """
 
     def __init__(self) -> None:
-        # Required configuration
+        # Transport configuration
+        transport_env = os.getenv("CANVAS_MCP_TRANSPORT", "stdio").lower()
+        if transport_env not in ("stdio", "sse", "streamable-http"):
+            transport_env = "stdio"
+        self.transport: TransportType = transport_env  # type: ignore
+        
+        # Multi-tenant mode is enabled for SSE/HTTP transports
+        self.multi_tenant = self.transport in ("sse", "streamable-http")
+        
+        # Canvas API configuration (used in single-tenant stdio mode)
+        # In multi-tenant mode, these come from the bearer token
         self.canvas_api_token = os.getenv("CANVAS_API_TOKEN", "")
-        self.canvas_api_url = os.getenv("CANVAS_API_URL", "https://canvas.illinois.edu/api/v1")
+        self.canvas_api_url = os.getenv("CANVAS_API_URL", "https://canvas.instructure.com/api/v1")
 
         # Optional configuration with defaults
         self.mcp_server_name = os.getenv("MCP_SERVER_NAME", "canvas-api")
@@ -65,6 +99,11 @@ class Config:
         # Optional metadata
         self.institution_name = os.getenv("INSTITUTION_NAME", "")
         self.timezone = os.getenv("TIMEZONE", "UTC")
+        
+        # SSE server configuration (for multi-tenant mode)
+        self.sse_host = os.getenv("CANVAS_MCP_HOST", "0.0.0.0")
+        self.sse_port = _int_env("CANVAS_MCP_PORT", 8000)
+        self.sse_path = os.getenv("CANVAS_MCP_SSE_PATH", "/sse")
 
     @property
     def api_base_url(self) -> str:
@@ -90,15 +129,19 @@ def get_config() -> Config:
 
 
 def validate_config() -> bool:
-    """Validate that required configuration is present."""
+    """Validate that required configuration is present.
+    
+    In multi-tenant mode (SSE), CANVAS_API_TOKEN and CANVAS_API_URL are not
+    required as credentials come from the bearer token.
+    
+    Returns:
+        True if configuration is valid, False otherwise.
+    """
     config = get_config()
     unimplemented_env_vars = {
         "TOKEN_STORAGE_BACKEND": "token storage backend selection is not enforced yet",
         "TOKEN_ENVELOPE_KEY_SOURCE": "token envelope encryption is not enforced yet",
         "TOKEN_STARTUP_VALIDATION": "token startup validation is not enforced yet",
-        "MCP_CLIENT_AUTH_MODE": "MCP client authentication is not implemented for stdio transport",
-        "MCP_CLIENT_API_KEY_REQUIRED": "MCP client authentication is not implemented for stdio transport",
-        "MCP_CLIENT_CERT_AUTHORITY": "MCP client authentication is not implemented for stdio transport",
         "LOG_REDACT_PII": "PII redaction is not enforced yet",
         "LOG_ROTATION_DAYS": "log rotation is not enforced yet",
         "LOG_ACCESS_EVENTS": "access/audit logging is not implemented yet",
@@ -106,24 +149,29 @@ def validate_config() -> bool:
         "LOG_RETENTION_DAYS": "log retention is not enforced yet",
         "LOG_DESTINATION": "log destinations are not configurable yet",
         "SIEM_FORWARDING_ENABLED": "SIEM forwarding is not implemented yet",
-        "MCP_BIND_HOST": "MCP uses stdio transport and does not bind network sockets",
-        "MCP_BIND_PORT": "MCP uses stdio transport and does not bind network sockets",
         "FIREWALL_HINT": "firewall hints are documentation-only",
     }
 
-    if not config.canvas_api_token:
-        print("Error: CANVAS_API_TOKEN environment variable is required", file=sys.stderr)
-        print("Please set it to your Canvas API token in your .env file", file=sys.stderr)
-        return False
+    # In multi-tenant mode, Canvas credentials are not required from env vars
+    if config.multi_tenant:
+        print(f"Running in multi-tenant mode ({config.transport} transport)", file=sys.stderr)
+        print(f"Credentials will be provided via bearer token (format: url|apikey)", file=sys.stderr)
+    else:
+        # Single-tenant mode requires Canvas credentials
+        if not config.canvas_api_token:
+            print("Error: CANVAS_API_TOKEN environment variable is required", file=sys.stderr)
+            print("Please set it to your Canvas API token in your .env file", file=sys.stderr)
+            print("Or use CANVAS_MCP_TRANSPORT=sse for multi-tenant mode", file=sys.stderr)
+            return False
 
-    if not config.canvas_api_url:
-        print("Error: CANVAS_API_URL environment variable is required", file=sys.stderr)
-        print("Please set it to your Canvas API URL in your .env file", file=sys.stderr)
-        return False
+        if not config.canvas_api_url:
+            print("Error: CANVAS_API_URL environment variable is required", file=sys.stderr)
+            print("Please set it to your Canvas API URL in your .env file", file=sys.stderr)
+            return False
 
-    if not config.canvas_api_url.endswith("/api/v1"):
-        print("Warning: CANVAS_API_URL should end with '/api/v1'", file=sys.stderr)
-        print(f"Current URL: {config.canvas_api_url}", file=sys.stderr)
+        if not config.canvas_api_url.endswith("/api/v1"):
+            print("Warning: CANVAS_API_URL should end with '/api/v1'", file=sys.stderr)
+            print(f"Current URL: {config.canvas_api_url}", file=sys.stderr)
 
     if config.ts_sandbox_mode not in {"auto", "local", "container"}:
         print(

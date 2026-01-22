@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urlencode
 
@@ -15,6 +16,9 @@ INITIAL_BACKOFF_SECONDS = 2
 
 # HTTP client will be initialized with configuration
 http_client: httpx.AsyncClient | None = None
+
+# Context variable for per-request credentials (SSE mode)
+_request_credentials: ContextVar[tuple[str, str] | None] = ContextVar('request_credentials', default=None)
 
 
 def _determine_data_type(endpoint: str) -> str:
@@ -71,12 +75,37 @@ def _should_anonymize_endpoint(endpoint: str) -> bool:
     return any(student_endpoint in endpoint_lower for student_endpoint in student_data_endpoints)
 
 
+def set_request_credentials(api_url: str, api_token: str) -> None:
+    """Set credentials for the current request context (SSE mode)."""
+    _request_credentials.set((api_url, api_token))
+
+
+def clear_request_credentials() -> None:
+    """Clear credentials from the current request context."""
+    _request_credentials.set(None)
+
+
 def _get_http_client() -> httpx.AsyncClient:
     """Get or create the HTTP client with current configuration."""
+    from .. import __version__
+
+    # Check if we have per-request credentials (SSE mode)
+    credentials = _request_credentials.get()
+    if credentials is not None:
+        api_url, api_token = credentials
+        # Create a new client for this request with tenant-specific credentials
+        return httpx.AsyncClient(
+            headers={
+                'Authorization': f'Bearer {api_token}',
+                'User-Agent': f'canvas-mcp/{__version__} (https://github.com/vishalsachdev/canvas-mcp)'
+            },
+            timeout=30  # Default timeout for per-request clients
+        )
+
+    # Fall back to global client (stdio mode)
     global http_client
     if http_client is None:
         from .config import get_config
-        from .. import __version__
         config = get_config()
         http_client = httpx.AsyncClient(
             headers={
@@ -117,22 +146,46 @@ async def make_canvas_request(
         skip_anonymization: Skip anonymization (used by paginated fetchers)
     """
 
-    from .config import get_config
-    config = get_config()
-    client = _get_http_client()
+    # Check if we have per-request credentials (SSE mode)
+    credentials = _request_credentials.get()
+    if credentials is not None:
+        api_base_url, _ = credentials
+        client = _get_http_client()
+        # Per-request client needs to be closed after use
+        should_close_client = True
+    else:
+        # Use global config (stdio mode)
+        from .config import get_config
+        config = get_config()
+        api_base_url = config.api_base_url
+        client = _get_http_client()
+        should_close_client = False
 
     # Ensure the endpoint starts with a slash
     if not endpoint.startswith('/'):
         endpoint = f"/{endpoint}"
 
     # Construct the full URL
-    url = f"{config.api_base_url.rstrip('/')}{endpoint}"
+    url = f"{api_base_url.rstrip('/')}{endpoint}"
+
+    # Get config for logging (only if available)
+    try:
+        from .config import get_config
+        config = get_config()
+        log_api_requests = config.log_api_requests
+        enable_data_anonymization = config.enable_data_anonymization
+        anonymization_debug = config.anonymization_debug
+    except Exception:
+        # In SSE mode without config, use defaults
+        log_api_requests = False
+        enable_data_anonymization = True
+        anonymization_debug = False
 
     # Retry loop for rate limiting
     for attempt in range(MAX_RETRIES + 1):
         try:
             # Log the request for debugging (if enabled)
-            if config.log_api_requests:
+            if log_api_requests:
                 retry_info = f" (retry {attempt}/{MAX_RETRIES})" if attempt > 0 else ""
                 print(f"Making {method.upper()} request to {url}{retry_info}", file=sys.stderr)
 
@@ -177,13 +230,17 @@ async def make_canvas_request(
 
             # Apply anonymization if enabled and this endpoint contains student data
             # Skip if explicitly requested (e.g., from paginated fetcher that will anonymize the full result)
-            if not skip_anonymization and config.enable_data_anonymization and _should_anonymize_endpoint(endpoint):
+            if not skip_anonymization and enable_data_anonymization and _should_anonymize_endpoint(endpoint):
                 data_type = _determine_data_type(endpoint)
                 result = anonymize_response_data(result, data_type)
 
                 # Log anonymization for debugging (if enabled)
-                if config.anonymization_debug:
+                if anonymization_debug:
                     print(f"🔒 Applied {data_type} anonymization to {endpoint}", file=sys.stderr)
+
+            # Close per-request client if needed
+            if should_close_client:
+                await client.aclose()
 
             return result
 
@@ -218,9 +275,15 @@ async def make_canvas_request(
 
         except Exception as e:
             print(f"Request failed: {str(e)}", file=sys.stderr)
+            # Close per-request client if needed
+            if should_close_client:
+                await client.aclose()
             return {"error": f"Request failed: {str(e)}"}
 
     # Should never reach here, but just in case
+    # Close per-request client if needed
+    if should_close_client:
+        await client.aclose()
     return {"error": "Max retries exceeded"}
 
 
@@ -363,14 +426,21 @@ async def fetch_all_paginated_results(endpoint: str, params: dict[str, Any] | No
         page += 1
 
     # Apply anonymization to the complete result set if needed
-    from .config import get_config
-    config = get_config()
+    try:
+        from .config import get_config
+        config = get_config()
+        enable_data_anonymization = config.enable_data_anonymization
+        anonymization_debug = config.anonymization_debug
+    except Exception:
+        # In SSE mode without config, use defaults
+        enable_data_anonymization = True
+        anonymization_debug = False
 
-    if config.enable_data_anonymization and _should_anonymize_endpoint(endpoint):
+    if enable_data_anonymization and _should_anonymize_endpoint(endpoint):
         data_type = _determine_data_type(endpoint)
         all_results = anonymize_response_data(all_results, data_type)
 
-        if config.anonymization_debug:
+        if anonymization_debug:
             print(f"🔒 Applied {data_type} anonymization to paginated results from {endpoint}", file=sys.stderr)
 
     return all_results

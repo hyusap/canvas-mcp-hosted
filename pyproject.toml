@@ -51,6 +51,7 @@ Issues = "https://github.com/vishalsachdev/canvas-mcp/issues"
 
 [project.scripts]
 canvas-mcp-server = "canvas_mcp.server:main"
+canvas-mcp-sse-server = "canvas_mcp.sse_server:main"
 
 [tool.hatch.version]
 path = "src/canvas_mcp/__init__.py"

@@ -6,12 +6,18 @@ A Model Context Protocol server for Canvas LMS integration.
 Provides educators and students with AI-powered tools for course management,
 assignment handling, discussion facilitation, student analytics, and personal
 academic tracking.
+
+Supports two transport modes:
+1. stdio (single-tenant): Traditional MCP stdio transport with env var credentials
+2. sse (multi-tenant): HTTP SSE transport with bearer token authentication
+   - Bearer token format: url|apikey
+   - Example: Authorization: Bearer https://canvas.instructure.com/api/v1|your_api_key
 """
 
 import argparse
 import sys
 
-from mcp.server.fastmcp import FastMCP
+from fastmcp import FastMCP
 
 from .core.config import get_config, validate_config
 from .core.logging import log_error, log_info
@@ -36,9 +42,26 @@ from .tools import (
 
 
 def create_server() -> FastMCP:
-    """Create and configure the Canvas MCP server."""
+    """Create and configure the Canvas MCP server.
+    
+    In multi-tenant mode (SSE), sets up bearer token authentication using
+    CanvasTokenVerifier. In single-tenant mode (stdio), no auth is required
+    as credentials come from environment variables.
+    
+    Returns:
+        Configured FastMCP server instance
+    """
     config = get_config()
-    mcp = FastMCP(config.mcp_server_name)
+    
+    # In multi-tenant mode, use bearer token authentication
+    if config.multi_tenant:
+        from .core.auth import CanvasTokenVerifier
+        auth = CanvasTokenVerifier()
+        mcp = FastMCP(config.mcp_server_name, auth=auth)
+    else:
+        # Single-tenant mode: no auth needed (credentials from env vars)
+        mcp = FastMCP(config.mcp_server_name)
+    
     return mcp
 
 
@@ -170,7 +193,13 @@ def main() -> None:
             sys.exit(1)
 
     # Normal server startup
-    log_info(f"Starting Canvas MCP server with API URL: {config.canvas_api_url}")
+    if config.multi_tenant:
+        log_info(f"Starting Canvas MCP server in multi-tenant mode ({config.transport})")
+        log_info(f"Server URL: http://{config.sse_host}:{config.sse_port}{config.sse_path}")
+        log_info("Authentication: Bearer token (format: url|apikey)")
+    else:
+        log_info(f"Starting Canvas MCP server with API URL: {config.canvas_api_url}")
+    
     if config.institution_name:
         log_info(f"Institution: {config.institution_name}")
     log_info("Use Ctrl+C to stop the server")
@@ -180,19 +209,27 @@ def main() -> None:
     register_all_tools(mcp)
 
     try:
-        # Run the server
-        mcp.run()
+        # Run the server with appropriate transport
+        if config.multi_tenant:
+            mcp.run(
+                transport=config.transport,
+                host=config.sse_host,
+                port=config.sse_port,
+                path=config.sse_path,
+            )
+        else:
+            mcp.run(transport=config.transport)
     except KeyboardInterrupt:
         log_info("\nShutting down server...")
     except Exception as e:
         log_error("Server error", exc=e)
         sys.exit(1)
     finally:
-        # Cleanup HTTP client resources
-        import asyncio
-        from .core.client import cleanup_http_client
-
-        asyncio.run(cleanup_http_client())
+        # Cleanup HTTP client resources (only needed for single-tenant mode)
+        if not config.multi_tenant:
+            import asyncio
+            from .core.client import cleanup_http_client
+            asyncio.run(cleanup_http_client())
         log_info("Server stopped")
 
 
